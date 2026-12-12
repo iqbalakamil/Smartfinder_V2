@@ -6699,6 +6699,9 @@ function buildMarketEstimationStructured({ radiusKm, districtAnalysis, competito
   const monthlyFee = 560000;
   const capacityPerPoi = regionalBenchmark.capacity_range.average;
   const competitorCount = toInteger(competitorMap?.count_estimate) || 0;
+  const marketSizeChildren = competitorCount > 0 && capacityPerPoi != null
+    ? Math.round(competitorCount * capacityPerPoi)
+    : null;
   const marketSize = competitorCount > 0 ? competitorCount * monthlyFee * capacityPerPoi * 12 : null;
   const marketSizeScenarios = {
     low: buildSingleMarketScenarioStructured({ sam, rate: 0.01, annualFee: monthlyFee * 12, branchCapacityMax: BRANCH_CAPACITY_MAX }),
@@ -6720,6 +6723,7 @@ function buildMarketEstimationStructured({ radiusKm, districtAnalysis, competito
     som,
     supply_based: { total_capacity: totalCapacity, utilization_rate: utilizationRate, active_market: activeMarket },
     market_size_scenarios: marketSizeScenarios,
+    market_size_children: marketSizeChildren,
     market_size_formula: {
       competitor_poi_count: competitorMap?.count_estimate ?? null,
       max_capacity_per_poi: capacityPerPoi,

@@ -1223,6 +1223,100 @@ function getPdfDemographyReport(result) {
     : null;
 }
 
+function getNestedIndicator(source, aliases) {
+  const wanted = new Set(aliases.map((key) => key.toLowerCase().replace(/[^a-z0-9]/g, "")));
+  const seen = new WeakSet();
+  const visit = (value) => {
+    if (!value || typeof value !== "object" || seen.has(value)) return null;
+    seen.add(value);
+    for (const [key, item] of Object.entries(value)) {
+      if (wanted.has(key.toLowerCase().replace(/[^a-z0-9]/g, "")) && item != null && String(item).trim() !== "") return item;
+    }
+    for (const item of Object.values(value)) {
+      const found = visit(item);
+      if (found != null) return found;
+    }
+    return null;
+  };
+  return visit(source);
+}
+
+function calculateNielsenSes(source) {
+  // GEOTENCY's Nielsen-style 26-point household score: food spending,
+  // drinking-water source, cooking-energy source and home electricity.
+  const foodRaw = getNestedIndicator(source, ["food_expenditure_monthly", "food_expenditure_monthly_hh", "food_expenditure_hh", "monthly_food_expenditure", "ses_food_expenditure", "food_expenditure", "food_expenditure_class", "pengeluaran_makanan", "pengeluaran_pangan", "pengeluaran_makanan_bulanan"]);
+  const waterRaw = getNestedIndicator(source, ["source_of_drinking_water", "drinking_water_source", "drinking_water", "water_source", "ses_drinking_water", "drinking_water_score", "sumber_air_minum", "air_minum_utama"]);
+  const cookingRaw = getNestedIndicator(source, ["energy_source_for_cooking", "cooking_energy_source", "cooking_energy", "ses_cooking_energy", "energy_source", "cooking_energy_score", "sumber_energi_memasak", "bahan_bakar_memasak"]);
+  const electricityRaw = getNestedIndicator(source, ["electricity_at_home", "home_electricity", "electricity_power", "electricity_watt", "ses_electricity", "electricity", "electricity_score", "installed_electricity_wattage", "daya_listrik_rumah", "daya_listrik", "listrik_watt"]);
+  if ([foodRaw, waterRaw, cookingRaw, electricityRaw].some((value) => value == null)) return null;
+
+  const numericValues = (value) => {
+    const text = String(value).toLowerCase();
+    const sharedUnit = text.match(/\b(million|juta|m|thousand|ribu|k)\b/)?.[1] || "";
+    return [...text.matchAll(/([\d]+(?:[.,][\d]+)*)\s*(million|juta|m|thousand|ribu|k)?/g)].map((match) => {
+      const token = match[1];
+      let amount = /^\d{1,3}(?:[.,]\d{3})+$/.test(token)
+        ? Number(token.replace(/[.,]/g, ""))
+        : Number(token.replace(",", "."));
+      if (!Number.isFinite(amount)) return null;
+      const unit = match[2] || sharedUnit;
+      if (/million|juta|^m$/.test(unit)) amount *= 1000000;
+      else if (/thousand|ribu|^k$/.test(unit)) amount *= 1000;
+      return amount;
+    }).filter(Number.isFinite);
+  };
+  const numeric = (value) => {
+    const values = numericValues(value);
+    return values.length > 1 ? (values[0] + values[1]) / 2 : values[0] ?? null;
+  };
+  const foodAmount = numeric(foodRaw);
+  let foodScore = null;
+  const foodCode = Number(foodRaw);
+  if (Number.isInteger(foodCode) && [1, 2, 3, 4, 5].includes(foodCode)) foodScore = foodCode;
+  else if (foodAmount != null) {
+    if (foodAmount < 750000) foodScore = 1;
+    else if (foodAmount < 1200000) foodScore = 2;
+    else if (foodAmount <= 5000000) foodScore = 3;
+    else if (foodAmount <= 7000000) foodScore = 4;
+    else foodScore = 5;
+  }
+  const waterText = String(waterRaw).toLowerCase();
+  const waterCode = Number(waterRaw);
+  const waterScore = Number.isFinite(waterCode) && [1, 2, 4, 5, 6, 8].includes(waterCode) ? waterCode
+    : /air kemasan bermerk|bottled.*branded/.test(waterText) ? 8
+    : /air isi ulang|refill/.test(waterText) ? 6
+    : /ledeng|piped|meteran|eceran/.test(waterText) ? 5
+    : /sumur bor|pompa|borewell/.test(waterText) ? 4
+    : /sumur terlindung|protected well/.test(waterText) ? 2
+    : /sumur tak terlindung|unprotected well|lainnya|others/.test(waterText) ? 1
+    : null;
+  const cookingText = String(cookingRaw).toLowerCase();
+  const cookingCode = Number(cookingRaw);
+  const cookingScore = Number.isFinite(cookingCode) && [1, 2, 4, 5].includes(cookingCode) ? cookingCode
+    : /listrik|electric/.test(cookingText) ? 5
+    : /elpiji\s*12|lpg\s*12/.test(cookingText) ? 4
+    : /elpiji\s*3|lpg\s*3|minyak tanah|kerosene|gas kota|city gas/.test(cookingText) ? 2
+    : /arang|briket|kayu|lainnya|others|tidak memasak|does not cook/.test(cookingText) ? 1
+    : null;
+  const powerText = String(electricityRaw).toLowerCase();
+  const power = numeric(electricityRaw);
+  const powerCode = Number(electricityRaw);
+  const electricityScore = Number.isFinite(powerCode) && [1, 3, 4, 5, 6, 8].includes(powerCode) ? powerCode
+    : /tanpa meter|n\/a|tidak ada|no meter/.test(powerText) ? 1
+    : power != null ? (power > 2200 ? 8 : power >= 2200 ? 6 : power >= 1300 ? 5 : power >= 900 ? 4 : power >= 450 ? 3 : null)
+    : null;
+  if ([foodScore, waterScore, cookingScore, electricityScore].some((score) => score == null)) return null;
+  const score = foodScore + waterScore + cookingScore + electricityScore;
+  const segment = score >= 23 ? "A1 · Upper Class"
+    : score >= 20 ? "A2 · Upper Class"
+    : score >= 17 ? "B · Upper Middle"
+    : score >= 14 ? "C1 · Middle"
+    : score >= 11 ? "C2 · Middle Lower"
+    : score >= 7 ? "D · Lower"
+    : "E · Lower Class";
+  return { score, segment, components: { food: foodScore, water: waterScore, cooking: cookingScore, electricity: electricityScore } };
+}
+
 function buildPdfDataTable(title, headers = [], rows = []) {
   return `
     <div class="pdf-subsection">
@@ -1370,11 +1464,8 @@ function buildPdfDemographyCharts(report) {
   const births = [2020, 2021, 2022, 2023, 2024].map((year) => ({
     label: String(year), value: report?.pertumbuhan_penduduk?.[`lahir_tahun_${year}`],
   }));
-  const reportTables = Object.entries(report)
-    .filter(([key, value]) => key !== "raw_attributes" && value != null && typeof value === "object")
-    .map(([key, value]) => buildNestedJsonTables(formatJsonKeyLabel(key), value))
-    .join("");
-  return `<div class="pdf-chart-stack"><div class="card"><h3>Data Demografi Dukcapil</h3>${reportTables || '<p class="muted">Tabel demografi tidak tersedia.</p>'}</div><div class="card"><h3>Kelompok Usia</h3>${buildPdfVerticalBarChart(ageGroups.map(([label, key], index) => ({ label, value: report?.kelompok_usia?.[key], color: ["#0f766e", "#1d4ed8", "#3b82f6", "#f59e0b"][index % 4] })))}</div><div class="card"><h3>Jumlah Kelahiran per Tahun</h3>${buildPdfLineChart(births, { valueFormatter: formatNumber })}</div><div class="card"><h3>Pekerjaan</h3>${buildPdfPieChart(occupations)}</div></div>`;
+  const totalPopulation = Number(report?.jumlah_penduduk || report?.total_penduduk || report?.penduduk || 0);
+  return `<div class="pdf-chart-stack"><div class="card"><h3>Kelompok Usia</h3>${buildPdfVerticalBarChart(ageGroups.map(([label, key], index) => ({ label, value: report?.kelompok_usia?.[key], color: ["#0f766e", "#1d4ed8", "#3b82f6", "#f59e0b"][index % 4] })))}</div><div class="card"><h3>Jumlah Kelahiran per Tahun</h3>${buildPdfLineChart(births, { valueFormatter: formatNumber })}</div><div class="card"><h3>Komposisi Pekerjaan</h3>${buildPdfPieChart(occupations)}</div>${totalPopulation ? `<div class="card pdf-kpi"><span>Total penduduk</span><strong>${escapeHtml(formatNumber(totalPopulation))}</strong><small>jiwa</small></div>` : ""}</div>`;
 }
 
 function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
@@ -1391,38 +1482,42 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
     : "https://www.google.com/maps";
   const market = latestStructuredAnalysis?.market_estimation || {};
   const formula = market?.market_size_formula || {};
+  const marketSizeChildren = market.market_size_children ?? (Number(formula.competitor_poi_count) > 0 && Number(formula.average_capacity_benchmark) > 0
+    ? Math.round(Number(formula.competitor_poi_count) * Number(formula.average_capacity_benchmark))
+    : null);
   const competitorMap = latestStructuredAnalysis?.competitor_map || {};
   const poiSummary = latestStructuredAnalysis?.poi_summary || {};
   const decision = latestStructuredAnalysis?.decision || {};
   const quality = latestStructuredAnalysis?.data_quality || {};
   const topDistrict = latestStructuredAnalysis?.district_analysis?.[0] || {};
   const scenarios = market?.market_size_scenarios || {};
+  const samFactor = Number(formula.sam_factor) || 0;
+  const midPenetrationRate = Number(scenarios?.mid?.penetration_rate) || 0.02;
+  const branchCapacityMax = Number(latestStructuredAnalysis?.unit_economics?.branch_capacity_band?.max) || 300;
   const demographyReport = getPdfDemographyReport(latestStructuredAnalysis)
     || getPdfDemographyReport(latestAnalysisContext?.demographyPayload)
     || latestAnalysisContext?.demographyPayload?.report
     || null;
+  const nielsenSes = calculateNielsenSes({
+    analysis: latestStructuredAnalysis,
+    demography: latestAnalysisContext?.demographyPayload,
+  });
   const areaCoverage = Array.isArray(latestAnalysisContext?.areaCoverage) ? latestAnalysisContext.areaCoverage : [];
-  const landValueRows = landValueSummary?.samples?.length
-    ? landValueSummary.samples.map((sample) => [sample.label, sample.value])
-    : [];
   const landValueChartItems = Object.entries(landValueSummary?.rangeCounts || {})
     .map(([label, value], index) => ({ label, value, color: ["#0f766e", "#2563eb", "#f59e0b", "#7c3aed", "#db2777", "#0891b2"][index % 6] }));
-  const allPoiRows = allPois.map((poi, index) => {
-    const lat = poi?.lat == null || poi.lat === "" ? NaN : Number(poi.lat);
-    const lon = poi?.lon == null || poi.lon === "" ? NaN : Number(poi.lon);
-    const mapsUrl = poi.tags?.maps_link || poi.tags?.header_link_raw || poi.href
-      || (Number.isFinite(lat) && Number.isFinite(lon)
-        ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lon}`)}`
-        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(poi.name || "POI")}`);
-    return [
-      String(index + 1),
-      `<a href="${escapeAttribute(mapsUrl)}" target="_blank" rel="noopener">${escapeHtml(poi.name || "POI")}</a>`,
-      poi.categoryLabel || poi.category || "Lainnya",
-      Number.isFinite(lat) && Number.isFinite(lon) ? `${lat.toFixed(6)}, ${lon.toFixed(6)}` : "-",
-    ];
-  });
+  const landUseCounts = landValueSummary?.landUseCounts || {};
+  const landUseSampleCount = landValueSummary?.landUseSampleCount
+    || Object.values(landUseCounts).reduce((sum, count) => sum + (Number(count) || 0), 0);
+  const landUseChartItems = Object.entries(landUseCounts)
+    .sort((left, right) => Number(right[1]) - Number(left[1]))
+    .slice(0, 12)
+    .map(([label, count], index) => ({
+      label: `${label} (${formatNumber(count)} titik)`,
+      value: landUseSampleCount ? (Number(count) / landUseSampleCount) * 100 : 0,
+      color: ["#0f766e", "#1d4ed8", "#f59e0b", "#7c3aed", "#db2777", "#0891b2"][index % 6],
+    }));
   const analysisBars = [
-    { label: "Market Size", value: Number(market.market_size) || 0, display: formatCurrency(market.market_size), color: "#0f766e" },
+    { label: "Market Size (anak)", value: Number(marketSizeChildren) || 0, display: marketSizeChildren != null ? `${formatNumber(marketSizeChildren)} anak` : "-", color: "#0f766e" },
     { label: "TAM", value: Number(market.tam) || 0, display: formatNumber(market.tam), color: "#1d4ed8" },
     { label: "SAM", value: Number(market.sam) || 0, display: formatNumber(market.sam), color: "#2563eb" },
     { label: "SOM", value: Number(market.som) || 0, display: formatNumber(market.som), color: "#3b82f6" },
@@ -1444,30 +1539,21 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
       </div>
     `;
   }).join("");
-  const poiRows = groupedPois.length
-    ? groupedPois.map(([label, count]) => `
-      <tr>
-        <td>${escapeHtml(label)}</td>
-        <td class="number-cell">${escapeHtml(formatNumber(count))}</td>
-      </tr>
-    `).join("")
-    : `
-      <tr>
-        <td colspan="2">Belum ada data POI.</td>
-      </tr>
-    `;
+  const poiChartHtml = groupedPois.length
+    ? buildPdfBarChart(groupedPois.slice(0, 12).map(([label, value], index) => ({ label, value, color: ["#0f766e", "#1d4ed8", "#f59e0b", "#7c3aed", "#db2777", "#0891b2"][index % 6] })))
+    : '<p class="muted">Data POI belum tersedia.</p>';
 
   const marketShareChartHtml = buildPdfBarChart([
     { label: "Low 1%", value: scenarios?.low?.students, color: "#94a3b8" },
     { label: "Mid 2%", value: scenarios?.mid?.students, color: "#2563eb" },
     { label: "High 5%", value: scenarios?.high?.students, color: "#0f766e" },
   ]);
-  const fixedMonthlyFee = 560000;
-  const scenarioRows = [
-    ["Low", "1%", formatNumber(scenarios?.low?.students), formatCurrency(fixedMonthlyFee), formatCurrency((Number(scenarios?.low?.students) || 0) * fixedMonthlyFee * 12)],
-    ["Mid", "2%", formatNumber(scenarios?.mid?.students), formatCurrency(fixedMonthlyFee), formatCurrency((Number(scenarios?.mid?.students) || 0) * fixedMonthlyFee * 12)],
-    ["High", "5%", formatNumber(scenarios?.high?.students), formatCurrency(fixedMonthlyFee), formatCurrency((Number(scenarios?.high?.students) || 0) * fixedMonthlyFee * 12)],
-  ];
+  const fixedMonthlyFee = Number(formula.spp_monthly) || 560000;
+  const scenarioRevenueChartHtml = buildPdfBarChart([
+    { label: "Low · 1%", value: (Number(scenarios?.low?.students) || 0) * fixedMonthlyFee * 12, color: "#94a3b8" },
+    { label: "Mid · 2%", value: (Number(scenarios?.mid?.students) || 0) * fixedMonthlyFee * 12, color: "#2563eb" },
+    { label: "High · 5%", value: (Number(scenarios?.high?.students) || 0) * fixedMonthlyFee * 12, color: "#0f766e" },
+  ], { valueFormatter: formatCurrency });
 
   return `
     <!DOCTYPE html>
@@ -1506,9 +1592,53 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
         .pdf-pre { margin: 0; padding: 14px; border: 1px solid #d9d0c3; border-radius: 12px; background: #fff; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; }
         .insight-list { margin: 0; padding-left: 18px; }
         .insight-list li { margin-bottom: 8px; line-height: 1.5; }
+        /* Compact editorial report styling shared by the standalone PDF and FSD appendix. */
+        :root { color-scheme: light; }
+        body { max-width: 210mm; margin: 0 auto; padding: 0; color: #172b3a; background: #fff; font-family: Arial, sans-serif; font-size: 10pt; line-height: 1.38; }
+        h1 { font-size: 25pt; letter-spacing: -.04em; color: #102f3b; }
+        h2 { font-size: 15pt; color: #123f4c; padding-bottom: 5px; border-bottom: 1px solid #d6e2e5; }
+        h3 { font-size: 10.5pt; }
+        p { line-height: 1.42; }
+        .hero { padding: 16px 18px; border: 0; border-left: 5px solid #0f766e; border-radius: 4px; background: #f1f7f6; }
+        .meta-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin-top: 10px; }
+        .meta-card,.card { padding: 10px 12px; border: 1px solid #dce7e8; border-radius: 6px; box-shadow: none; }
+        .section { margin-top: 14px; break-inside: auto; page-break-inside: auto; }
+        .section h2 { margin-bottom: 8px; }
+        .pdf-subsection { margin-top: 9px; }
+        .pdf-subsection h3 { margin-bottom: 5px; }
+        table { font-size: 8.5pt; }
+        th,td { padding: 5px 7px; border: 1px solid #dce5e7; }
+        th { color: #244652; background: #eef4f4; font-weight: 700; }
+        tbody tr:nth-child(even) { background: #f8fbfb; }
+        .chart-grid { gap: 7px; }
+        .chart-row { gap: 4px; }
+        .chart-track { height: 9px; border: 0; background: #e8eff0; }
+        .chart-fill { box-shadow: none; }
+        .analysis-grid { grid-template-columns: 1.05fr .95fr; gap: 9px; }
+        .pdf-chart-stack { grid-template-columns: minmax(0,1fr); gap: 14px; }
+        .pdf-chart-stack>.card { min-width: 0; padding: 14px; }
+        .pdf-chart-stack>.card:first-child { grid-column: auto; }
+        .pdf-chart-stack svg { display: block; width: 100%; max-height: none; }
+        .muted { font-size: 8pt; color: #687b82; }
+        .pdf-kpi-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+        .pdf-kpi { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+        .pdf-kpi span,.pdf-kpi small { color: #687b82; font-size: 8pt; }
+        .pdf-kpi strong { color: #123f4c; font-size: 15pt; overflow-wrap: anywhere; }
+        .compact-kpis { margin-top: 8px; }
+        .coverage-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+        .coverage-tags span { padding: 3px 7px; border-radius: 999px; background: #eef4f4; color: #244652; font-size: 8pt; }
         @media print {
-          body { margin: 12px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-          .analysis-grid, .meta-grid { grid-template-columns: 1fr; }
+          @page { size: A4 portrait; margin: 10mm 11mm; }
+          body { max-width: none; margin: 0; padding: 0; font-size: 9pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+          .section { margin-top: 10px; }
+          .analysis-grid { grid-template-columns: 1.05fr .95fr; }
+          .meta-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+          .pdf-chart-stack { grid-template-columns: minmax(0,1fr); gap: 12px; }
+          h2,.pdf-subsection h3 { break-after: avoid; page-break-after: avoid; }
+          thead { display: table-header-group; }
+          tr,.card,.meta-card { break-inside: avoid; page-break-inside: avoid; }
+          .pdf-subsection { break-inside: auto; page-break-inside: auto; }
+          a { color: #0f5260; text-decoration: none; }
         }
       </style>
     </head>
@@ -1538,88 +1668,70 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
 
       <section class="section">
         <h2>Jumlah Masing-Masing POI</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Kategori POI</th>
-              <th class="number-cell">Jumlah</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${poiRows}
-            <tr>
-              <td><strong>Total POI</strong></td>
-              <td class="number-cell"><strong>${escapeHtml(formatNumber(allPois.length))}</strong></td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="card pdf-kpi"><span>Total titik terpetakan</span><strong>${escapeHtml(formatNumber(allPois.length))}</strong></div>
       </section>
 
       <section class="section">
         <h2>Ringkasan Cakupan Radius 3 km</h2>
-        ${buildPdfDataTable("Kelurahan yang masuk radius", ["No.", "Kelurahan", "Kecamatan", "Kota/Kabupaten"], areaCoverage.map((area, index) => [String(index + 1), area.village || area.subdistrict || area.district || "-", area.subdistrict || area.district || "-", area.city || "-"]))}
-        ${buildPdfDataTable("Nilai tanah dalam radius", ["Ringkasan", "Nilai"], [
-          ["Rata-rata nilai ZNT per m²", landValueSummary?.average != null ? formatCurrency(landValueSummary.average) : "Data tidak tersedia"],
-          ["Median nilai ZNT per m²", landValueSummary?.median != null ? formatCurrency(landValueSummary.median) : "Data tidak tersedia"],
-          ["Jumlah titik sampel dalam radius 3 km", formatNumber(landValueSummary?.sampleCount || 0)],
-          ["Jenis penggunaan tanah terbanyak", landValueSummary?.majorityLandUse ? `${landValueSummary.majorityLandUse.label} (${formatNumber(landValueSummary.majorityLandUse.count)} titik)` : "Data tidak tersedia"],
-        ])}
-        <p class="muted">Rata-rata dihitung dari nilai tengah range BIG ZNT pada titik yang berhasil ditemukan. Penggunaan tanah mayoritas dihitung dari kategori pada titik sampel, bukan luasan bidang.</p>
-        ${buildPdfDataTable("Nilai tanah per titik sampel", ["Titik sampel", "Range / nilai tanah"], landValueRows)}
+        <div class="pdf-kpi-grid">
+          <div class="card pdf-kpi"><span>Kelurahan terjangkau</span><strong>${escapeHtml(formatNumber(areaCoverage.length))}</strong></div>
+          <div class="card pdf-kpi"><span>Rata-rata ZNT / m²</span><strong>${landValueSummary?.average != null ? escapeHtml(formatCurrency(landValueSummary.average)) : "-"}</strong></div>
+          <div class="card pdf-kpi"><span>Median ZNT / m²</span><strong>${landValueSummary?.median != null ? escapeHtml(formatCurrency(landValueSummary.median)) : "-"}</strong></div>
+          <div class="card pdf-kpi"><span>Titik sampel tanah</span><strong>${escapeHtml(formatNumber(landValueSummary?.sampleCount || 0))}</strong></div>
+        </div>
+        <p class="muted">Rata-rata ZNT dihitung dari nilai tengah range pada titik sampel yang berhasil ditemukan. Grafik penggunaan tanah menunjukkan proporsi kategori pada titik sampel, bukan proporsi luas bidang.</p>
         <div class="card" style="margin-top:14px;">
           <h3>Grafik Sebaran Kelas Nilai Tanah</h3>
           ${landValueChartItems.length ? buildPdfBarChart(landValueChartItems) : '<p class="muted">Grafik belum tersedia karena tidak ada kelas nilai tanah yang dikembalikan untuk titik sampel.</p>'}
           <p class="muted">Grafik menunjukkan jumlah titik sampel pada setiap kelas nilai tanah, bukan jumlah bidang tanah.</p>
         </div>
+        <div class="card" style="margin-top:10px;">
+          <h3>Rata-rata penggunaan tanah dalam radius 3 km</h3>
+          ${landValueSummary?.majorityLandUse ? `<p><b>Jenis terbanyak:</b> ${escapeHtml(landValueSummary.majorityLandUse.label)} — ${escapeHtml(formatNumber(landValueSummary.majorityLandUse.count))} dari ${escapeHtml(formatNumber(landUseSampleCount))} titik (${landUseSampleCount ? ((landValueSummary.majorityLandUse.count / landUseSampleCount) * 100).toFixed(1) : 0}%).</p>` : ""}
+          ${landUseChartItems.length ? buildPdfBarChart(landUseChartItems, { valueFormatter: (value) => `${Number(value).toFixed(1)}%` }) : '<p class="muted">Grafik penggunaan tanah belum tersedia karena tidak ada hasil identifikasi.</p>'}
+          <p class="muted">Persentase dihitung dari kategori penggunaan tanah yang teridentifikasi pada titik sampel; bukan estimasi persentase luas wilayah.</p>
+        </div>
         <p class="muted">Nilai tanah adalah sampel titik yang tersebar di dalam radius 3 km; hasil mengikuti cakupan layer BIG ZNT/BHUMI dan tidak mewakili setiap bidang tanah.</p>
       </section>
 
       <section class="section">
-        <h2>Daftar POI Potensial (${escapeHtml(formatNumber(allPois.length))})</h2>
-        ${buildPdfDataTable("POI di area analisa", ["No.", "Nama", "Kategori", "Koordinat"], allPoiRows)}
+        <h2>Grafik Distribusi POI (${escapeHtml(formatNumber(allPois.length))})</h2>
+        <div class="card"><h3>12 kategori POI terbanyak</h3>${poiChartHtml}<p class="muted">Menampilkan kategori dengan titik terbanyak; total ${escapeHtml(formatNumber(groupedPois.length))} kategori.</p></div>
       </section>
 
       <section class="section">
-        <h2>Grafik Hasil Analisa Area</h2>
+        <h2>Market Sizing & Potensi Pendapatan Investor</h2>
         <div class="analysis-grid">
           <div class="card">
             <div class="chart-grid">
               ${barHtml}
             </div>
           </div>
-          <div class="card">
-            <table>
-              <tbody>
-                <tr><th>Benchmark wilayah</th><td>${escapeHtml(formula.region_benchmark || "-")}</td></tr>
-                <tr><th>Jumlah kompetitor</th><td>${escapeHtml(formatNumber(formula.competitor_poi_count))}</td></tr>
-                <tr><th>SPP acuan simulasi</th><td>${escapeHtml(formatCurrency(fixedMonthlyFee))} per bulan</td></tr>
-                <tr><th>Rata-rata kapasitas</th><td>${escapeHtml(formula.average_capacity_benchmark != null ? `${formatNumber(formula.average_capacity_benchmark)} murid` : "-")}</td></tr>
-                <tr><th>Market Size</th><td>${escapeHtml(formatCurrency(market.market_size))}</td></tr>
-                <tr><th>TAM / SAM / SOM</th><td>${escapeHtml(`${formatNumber(market.tam)} / ${formatNumber(market.sam)} / ${formatNumber(market.som)}`)}</td></tr>
-                <tr><th>Density kompetitor</th><td>${escapeHtml(competitorMap.density_level || "-")}</td></tr>
-                <tr><th>Total kategori fasilitas keluarga</th><td>${escapeHtml(formatNumber(poiSummary?.categories?.fasilitas_keluarga))}</td></tr>
-              </tbody>
-            </table>
+          <div class="pdf-kpi-grid">
+            <div class="card pdf-kpi"><span>Benchmark wilayah</span><strong>${escapeHtml(formula.region_benchmark || "-")}</strong></div>
+            <div class="card pdf-kpi"><span>Kompetitor</span><strong>${escapeHtml(formatNumber(competitorMap.count_estimate))}</strong></div>
+            <div class="card pdf-kpi"><span>Market size (setara anak)</span><strong>${marketSizeChildren != null ? `${escapeHtml(formatNumber(marketSizeChildren))} anak` : "-"}</strong></div>
+            <div class="card pdf-kpi"><span>Potensi omzet kapasitas penuh / tahun</span><strong>${escapeHtml(formatCurrency(market.market_size))}</strong></div>
+            <div class="card pdf-kpi"><span>TAM · SAM · SOM</span><strong>${escapeHtml(`${formatNumber(market.tam)} · ${formatNumber(market.sam)} · ${formatNumber(market.som)}`)}</strong></div>
           </div>
         </div>
-      </section>
-
-      <section class="section">
-        <h2>Simulasi Market Share</h2>
+        <div class="card market-formula-card">
+          <h3>Rumus dan asumsi utama</h3>
+          <p><b>TAM · total pasar:</b> ${escapeHtml(formatNumber(market.tam))} anak usia 2–7 tahun di area analisa.</p>
+          <p><b>SAM · pasar yang dapat dilayani:</b> TAM × ${(samFactor * 100).toFixed(0)}% faktor wilayah (${escapeHtml(formula.pricing_segment || formula.region_benchmark || "segmentasi area")}) = <b>${escapeHtml(formatNumber(market.sam))} anak</b>.</p>
+          <p><b>SOM · target realistis:</b> SAM × ${(midPenetrationRate * 100).toFixed(0)}% penetrasi, dibatasi kapasitas cabang maksimum ${escapeHtml(formatNumber(branchCapacityMax))} siswa = <b>${escapeHtml(formatNumber(market.som))} siswa</b>.</p>
+          <p><b>Market Size · kapasitas pasar saat ini:</b> ${escapeHtml(formatNumber(formula.competitor_poi_count))} kompetitor × ${escapeHtml(formatNumber(formula.average_capacity_benchmark))} kursi rata-rata = <b>${marketSizeChildren != null ? `${escapeHtml(formatNumber(marketSizeChildren))} kursi anak` : "belum tersedia"}</b>.</p>
+          <p><b>Potensi omzet kapasitas penuh/tahun:</b> kompetitor × kapasitas rata-rata × SPP ${escapeHtml(formatCurrency(fixedMonthlyFee))}/bulan × 12 = <b>${escapeHtml(formatCurrency(market.market_size))}/tahun</b>.</p>
+          <p><b>Proyeksi omzet target SOM:</b> ${escapeHtml(formatNumber(market.som))} siswa × SPP ${escapeHtml(formatCurrency(fixedMonthlyFee))}/bulan × 12 = <b>${escapeHtml(formatCurrency(scenarios?.mid?.annual_revenue ?? ((Number(market.som) || 0) * fixedMonthlyFee * 12)))}/tahun</b>.</p>
+          <p class="muted">TAM/SAM/SOM mengukur permintaan anak; Market Size kursi mengukur kapasitas pesaing yang terdata. Potensi omzet kapasitas penuh bukan pendapatan aktual dan belum mengurangi okupansi. Validasi dengan survei keterisian kursi dan kesediaan bayar.</p>
+        </div>
         <div class="analysis-grid">
           <div class="card">
-            ${buildPdfDataTable("Tabel Simulasi Market Share", ["Skenario", "Penetrasi", "Target Siswa", "SPP per Bulan", "Revenue Tahunan"], scenarioRows)}
+            <h3>Target siswa menurut penetrasi SAM</h3>${marketShareChartHtml}
           </div>
           <div class="card">
-            <h3>Grafik Target Siswa per Skenario</h3>
-            ${marketShareChartHtml}
-            <table style="margin-top:12px;">
-              <tbody>
-                <tr><th>Market Share Backend</th><td>${escapeHtml(market.market_share != null ? `${market.market_share}%` : "-")}</td></tr>
-                <tr><th>Potential Revenue</th><td>${escapeHtml(formatCurrency(market.potential_revenue))}</td></tr>
-                <tr><th>Market Gap</th><td>${escapeHtml(formatNumber(market.market_gap))}</td></tr>
-              </tbody>
-            </table>
+            <h3>Potensi revenue tahunan</h3>${scenarioRevenueChartHtml}
+            <div class="pdf-kpi-grid compact-kpis"><div class="pdf-kpi"><span>Market share</span><strong>${escapeHtml(market.market_share != null ? `${market.market_share}%` : "-")}</strong></div><div class="pdf-kpi"><span>Market gap</span><strong>${escapeHtml(formatNumber(market.market_gap))}</strong></div></div>
             <p class="muted">Market Share Backend membandingkan target siswa SOM dengan total kapasitas kompetitor yang terdata. Nilai ini menunjukkan porsi terhadap kapasitas pesaing, bukan penetrasi SAM.</p>
           </div>
         </div>
@@ -1631,6 +1743,7 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
           ${buildPdfDemographyCharts(demographyReport)}
         </div>
       </section>
+      ${nielsenSes ? `<section class="section"><h2>SES Rumah Tangga · Metode Nielsen</h2><div class="pdf-kpi-grid"><div class="card pdf-kpi"><span>Skor gabungan</span><strong>${nielsenSes.score} / 26</strong></div><div class="card pdf-kpi"><span>Kelas sosial ekonomi</span><strong>${escapeHtml(nielsenSes.segment)}</strong></div></div><p class="muted">Skor dihitung dari pengeluaran pangan bulanan, sumber air minum, energi memasak, dan daya listrik rumah sesuai tabel skoring GEOTENCY. Skor komponen: pangan ${nielsenSes.components.food}, air ${nielsenSes.components.water}, energi ${nielsenSes.components.cooking}, listrik ${nielsenSes.components.electricity}.</p></section>` : ""}
     </body>
     </html>
   `;
@@ -1661,14 +1774,22 @@ function getPdfProperty(properties, names = []) {
 
 async function collectPdfLandValueSamples() {
   const { lat, lon } = currentMapContext;
-  const points = [[lat, lon]];
-  for (let index = 0; index < 12; index += 1) {
-    const angle = (index / 12) * Math.PI * 2;
-    const distanceKm = 2.5;
-    points.push([
-      lat + (distanceKm / 111.32) * Math.sin(angle),
-      lon + (distanceKm / (111.32 * Math.cos((lat * Math.PI) / 180))) * Math.cos(angle),
-    ]);
+  const radiusKm = 3;
+  const spacingKm = 0.9;
+  const rowSpacingKm = spacingKm * Math.sqrt(3) / 2;
+  const longitudeScale = 111.32 * Math.cos((lat * Math.PI) / 180);
+  const points = [];
+  for (let row = -Math.ceil(radiusKm / rowSpacingKm); row <= Math.ceil(radiusKm / rowSpacingKm); row += 1) {
+    const yKm = row * rowSpacingKm;
+    const xOffsetKm = Math.abs(row % 2) ? spacingKm / 2 : 0;
+    for (let column = -Math.ceil(radiusKm / spacingKm); column <= Math.ceil(radiusKm / spacingKm); column += 1) {
+      const xKm = column * spacingKm + xOffsetKm;
+      if ((xKm * xKm) + (yKm * yKm) > radiusKm * radiusKm) continue;
+      points.push([
+        lat + (yKm / 111.32),
+        lon + (xKm / longitudeScale),
+      ]);
+    }
   }
   const samplePoint = async (sampleLat, sampleLon, layer) => {
     const halfDegree = 0.005;
@@ -1695,7 +1816,7 @@ async function collectPdfLandValueSamples() {
         samplePoint(sampleLat, sampleLon, "umum:ZNTRANGE"),
         samplePoint(sampleLat, sampleLon, "umum:PenggunaanTanah"),
       ]);
-      const label = sampleIndex === 0 ? "Titik tengah" : `Titik radius ${sampleIndex} (2,5 km)`;
+      const label = `Titik sampel ${sampleIndex + 1}`;
       let landValue = null;
       if (valueResult.status === "fulfilled") {
         const { payload, properties } = valueResult.value;
@@ -1720,6 +1841,7 @@ async function collectPdfLandValueSamples() {
   }
   const prices = samples.map((sample) => sample.price).filter(Number.isFinite).sort((a, b) => a - b);
   const majorityEntry = [...landUseCounts.entries()].sort((a, b) => b[1] - a[1])[0] || null;
+  const landUseSampleCount = [...landUseCounts.values()].reduce((sum, count) => sum + count, 0);
   const rangeCounts = samples.reduce((counts, sample) => {
     counts[sample.value] = (counts[sample.value] || 0) + 1;
     return counts;
@@ -1730,8 +1852,8 @@ async function collectPdfLandValueSamples() {
     average: prices.length ? prices.reduce((sum, value) => sum + value, 0) / prices.length : null,
     median: prices.length ? (prices.length % 2 ? prices[middle] : (prices[middle - 1] + prices[middle]) / 2) : null,
     majorityLandUse: majorityEntry ? { label: majorityEntry[0], count: majorityEntry[1] } : null,
-    landUseCounts: Object.fromEntries(landUseCounts),
-    source: `${[...sources].join(", ") || "BIG ZNT / BHUMI"} (13 titik sampel dalam radius 3 km)`,
+    landUseCounts: Object.fromEntries(landUseCounts), landUseSampleCount,
+    source: `${[...sources].join(", ") || "BIG ZNT / BHUMI"} (${samples.length} titik ZNT dan ${landUseSampleCount} titik penggunaan tanah, tersebar pada grid 0,9 km di radius 3 km)`,
   };
 }
 
@@ -2545,7 +2667,8 @@ function renderAiAnalysisTables(result, fallbackContext = {}) {
         { label: "POI risiko", value: formatTextList(Array.isArray(fallbackContext.riskPois) ? fallbackContext.riskPois : []) },
       ]),
       buildTableSection("Market Size", [
-        { label: "Market Size", value: formatCurrency(market.market_size) },
+        { label: "Market Size (anak setara kapasitas kompetitor)", value: market.market_size_children != null ? `${formatNumber(market.market_size_children)} anak` : "-" },
+        { label: "Nilai omzet pasar tahunan", value: formatCurrency(market.market_size) },
         { label: "Benchmark wilayah", value: marketFormula.region_benchmark || "-" },
         { label: "Jumlah kompetitor", value: formatNumber(marketFormula.competitor_poi_count) },
         { label: "Rata-rata SPP", value: formatCurrency(marketFormula.average_spp_benchmark ?? marketFormula.spp_monthly) },
@@ -2637,7 +2760,8 @@ function buildStructuredNarrativeHtml(result, fallbackContext = {}) {
           <tr><th>TAM</th><td>${escapeHtml(formatNumber(market.tam))}</td></tr>
           <tr><th>SAM</th><td>${escapeHtml(formatNumber(market.sam))}</td></tr>
           <tr><th>SOM</th><td>${escapeHtml(formatNumber(market.som))}</td></tr>
-          <tr><th>Market size</th><td>${escapeHtml(formatCurrency(market.market_size))}</td></tr>
+          <tr><th>Market size (setara kapasitas anak)</th><td>${market.market_size_children != null ? `${escapeHtml(formatNumber(market.market_size_children))} anak` : "-"}</td></tr>
+          <tr><th>Omzet pasar tahunan</th><td>${escapeHtml(formatCurrency(market.market_size))}</td></tr>
           <tr><th>Market share</th><td>${escapeHtml(market.market_share != null ? `${market.market_share}%` : "-")}</td></tr>
           <tr><th>Potential revenue</th><td>${escapeHtml(formatCurrency(market.potential_revenue))}</td></tr>
           <tr><th>Break even</th><td>${escapeHtml(unitEconomics.break_even_students != null ? `${formatNumber(unitEconomics.break_even_students)} siswa` : "-")}</td></tr>
@@ -3189,6 +3313,7 @@ function buildDetailedTtamSamSomEstimate(structuredResult, aiResult) {
   const competitorMap = structured?.competitor_map || {};
   const supplyBased = market.supply_based || {};
   const unitEconomics = structured.unit_economics || {};
+  const nielsenSes = calculateNielsenSes(structured);
 
   // Core numbers
   const population = demography.population || 0;
@@ -3201,24 +3326,41 @@ function buildDetailedTtamSamSomEstimate(structuredResult, aiResult) {
   const sam = market.sam || 0;
   const som = market.som || 0;
   const marketSize = market.market_size || 0;
+  const marketSizeChildren = market.market_size_children ?? (competitorCount > 0 && capacityPerPoi > 0 ? Math.round(competitorCount * capacityPerPoi) : null);
   const marketGap = market.market_gap || 0;
   const reasoning = market.reasoning || '';
 
   const samFactor = formula.sam_factor || 0.35;
   const priceSegment = formula.pricing_segment || 'kelas menengah';
   const regionBenchmark = formula.region_benchmark || '-';
+  const midPenetrationRate = Number(scenarios?.mid?.penetration_rate) || 0.02;
+  const branchCapacityMax = Number(unitEconomics.branch_capacity_band?.max) || 300;
 
   let html = '';
 
   // TAM/SAM/SOM Cards
   html += `<div class="pp-section" style="border-left:4px solid #1d4ed8;">`;
   html += `<h4>📊 Estimasi Market (TAM / SAM / SOM) — Detail</h4>`;
-  html += `<div class="pp-metrics-grid" style="grid-template-columns:repeat(4,1fr);">`;
+  html += `<div class="pp-metrics-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">`;
   html += `<div class="pp-metric-card" style="border-left:4px solid #1d4ed8;"><div class="metric-label">TAM</div><div class="metric-value" style="color:#1d4ed8;font-size:1.1rem;">${formatNumber(tam)}</div><div class="metric-sublabel">Total target usia 2-7 th</div></div>`;
   html += `<div class="pp-metric-card" style="border-left:4px solid #2563eb;"><div class="metric-label">SAM</div><div class="metric-value" style="color:#2563eb;font-size:1.1rem;">${formatNumber(sam)}</div><div class="metric-sublabel">Target ${priceSegment}</div></div>`;
   html += `<div class="pp-metric-card" style="border-left:4px solid #3b82f6;"><div class="metric-label">SOM</div><div class="metric-value" style="color:#3b82f6;font-size:1.1rem;">${formatNumber(som)}</div><div class="metric-sublabel">3 tahun pertama</div></div>`;
-  html += `<div class="pp-metric-card" style="border-left:4px solid #0f766e;"><div class="metric-label">Market Size</div><div class="metric-value" style="color:#0f766e;font-size:1.1rem;">${formatCurrency(marketSize)}</div><div class="metric-sublabel">Revenue existing market</div></div>`;
+  html += `<div class="pp-metric-card" style="border-left:4px solid #0f766e;"><div class="metric-label">Market Size (anak)</div><div class="metric-value" style="color:#0f766e;font-size:1.1rem;">${marketSizeChildren != null ? `${formatNumber(marketSizeChildren)} anak` : "-"}</div><div class="metric-sublabel">Kompetitor × kapasitas rata-rata</div></div>`;
+  html += `<div class="pp-metric-card" style="border-left:4px solid #0891b2;"><div class="metric-label">Potensi omzet kapasitas penuh / tahun</div><div class="metric-value" style="color:#0891b2;font-size:1.1rem;">${formatCurrency(marketSize)}</div><div class="metric-sublabel">Kompetitor × kapasitas × SPP × 12</div></div>`;
   html += `</div>`;
+  if (nielsenSes) {
+    html += `<div class="pp-section" style="margin-top:10px;border-left:4px solid #7c3aed;"><h4>SES Rumah Tangga · Metode Nielsen</h4><strong>${nielsenSes.score}/26 · ${escapeHtml(nielsenSes.segment)}</strong><p>Skor komponen: pangan ${nielsenSes.components.food}, air ${nielsenSes.components.water}, energi memasak ${nielsenSes.components.cooking}, listrik ${nielsenSes.components.electricity}.</p></div>`;
+  }
+
+  html += `<div style="margin-top:12px;padding:14px;background:#f8fafc;border:1px solid #dbe5eb;border-radius:10px;">`;
+  html += `<h5 style="margin:0 0 8px;color:#123f4c;">Ringkasan Market untuk Investor</h5>`;
+  html += `<p><b>TAM:</b> ${formatNumber(tam)} anak usia 2-7 tahun di area analisa.</p>`;
+  html += `<p><b>SAM:</b> TAM ${formatNumber(tam)} × faktor wilayah ${(samFactor * 100).toFixed(0)}% (${escapeHtml(priceSegment)}) = <b>${formatNumber(sam)} anak.</b></p>`;
+  html += `<p><b>SOM:</b> SAM ${formatNumber(sam)} × penetrasi ${(midPenetrationRate * 100).toFixed(0)}%, dibatasi kapasitas maksimum ${formatNumber(branchCapacityMax)} siswa = <b>${formatNumber(som)} siswa.</b></p>`;
+  html += `<p><b>Market Size kapasitas:</b> ${formatNumber(competitorCount)} kompetitor × ${formatNumber(capacityPerPoi)} kursi rata-rata = <b>${marketSizeChildren != null ? `${formatNumber(marketSizeChildren)} kursi anak` : "belum tersedia"}.</b></p>`;
+  html += `<p><b>Omzet pasar kompetitor/tahun:</b> ${formatNumber(competitorCount)} × ${formatNumber(capacityPerPoi)} × ${formatCurrency(sppMonthly)} × 12 = <b>${formatCurrency(marketSize)}.</b></p>`;
+  html += `<p><b>Omzet target SOM/tahun:</b> ${formatNumber(som)} siswa × ${formatCurrency(sppMonthly)} × 12 = <b>${formatCurrency(scenarios?.mid?.annual_revenue ?? (som * sppMonthly * 12))}.</b></p>`;
+  html += `<p style="font-size:11px;color:#64748b;margin-bottom:0;">TAM/SAM/SOM mengukur permintaan anak. Market Size kapasitas menunjukkan kursi kompetitor yang terdata. Potensi omzet memakai kapasitas penuh, bukan penjualan aktual; validasi dengan okupansi serta survei harga.</p></div>`;
 
   // Detailed calculation breakdown
   html += `<div style="margin-top:14px;padding:14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;">`;
@@ -3785,6 +3927,9 @@ function renderUnifiedStructured(result) {
     const topDistrict = structured?.district_analysis?.[0] || {};
     const demography = topDistrict?.demography || {};
     const competitorMap = structured?.competitor_map || {};
+    const marketSizeChildren = mkt.market_size_children ?? (Number(formula.competitor_poi_count) > 0 && Number(formula.average_capacity_benchmark) > 0
+      ? Math.round(Number(formula.competitor_poi_count) * Number(formula.average_capacity_benchmark))
+      : null);
 
     // ── TAM SAM SOM Panel ──
     html += `<div class="pp-section"><h4>📊 Estimasi Market (TAM / SAM / SOM)</h4>`;
@@ -3792,7 +3937,8 @@ function renderUnifiedStructured(result) {
     html += `<div class="pp-metric-card" style="border-left:4px solid #1d4ed8;"><div class="metric-label">TAM (Total Addressable Market)</div><div class="metric-value" style="color:#1d4ed8;">${formatNumber(mkt.tam)} siswa</div><div class="metric-sublabel">Anak usia 2-7 tahun di area ini</div></div>`;
     html += `<div class="pp-metric-card" style="border-left:4px solid #2563eb;"><div class="metric-label">SAM (Serviceable Addressable Market)</div><div class="metric-value" style="color:#2563eb;">${formatNumber(mkt.sam)} siswa</div><div class="metric-sublabel">Target kelas menengah urban</div></div>`;
     html += `<div class="pp-metric-card" style="border-left:4px solid #3b82f6;"><div class="metric-label">SOM (Serviceable Obtainable Market)</div><div class="metric-value" style="color:#3b82f6;">${formatNumber(mkt.som)} siswa</div><div class="metric-sublabel">Target 3 tahun pertama</div></div>`;
-    html += `<div class="pp-metric-card" style="border-left:4px solid #0f766e;"><div class="metric-label">Market Size</div><div class="metric-value" style="color:#0f766e;">${formatCurrency(mkt.market_size)}</div><div class="metric-sublabel">Kompetitor × SPP × Kapasitas × 12</div></div>`;
+    html += `<div class="pp-metric-card" style="border-left:4px solid #0f766e;"><div class="metric-label">Market Size (anak)</div><div class="metric-value" style="color:#0f766e;">${marketSizeChildren != null ? `${formatNumber(marketSizeChildren)} anak` : "-"}</div><div class="metric-sublabel">Kompetitor × kapasitas rata-rata</div></div>`;
+    html += `<div class="pp-metric-card" style="border-left:4px solid #0891b2;"><div class="metric-label">Potensi omzet kapasitas penuh / tahun</div><div class="metric-value" style="color:#0891b2;">${formatCurrency(mkt.market_size)}</div><div class="metric-sublabel">Kompetitor × SPP × kapasitas × 12</div></div>`;
     html += `</div>`;
 
     // TAM SAM SOM breakdown
@@ -5680,7 +5826,9 @@ async function downloadFsdPdf() {
     .fsd-content .pdf-subsection{margin-top:6mm}
     .fsd-content .fsd-rab-print th,.fsd-content .fsd-rab-print td{padding:1.5mm;font-size:8px}
     .fsd-content .fsd-rab-print .fsd-rab-subtotal th{background:#e0f2fe;color:#075985}
-    .fsd-content .pdf-chart-stack>.card{margin:4mm 0}
+    .fsd-content .pdf-chart-stack{display:grid;grid-template-columns:minmax(0,1fr);gap:5mm}
+    .fsd-content .pdf-chart-stack>.card{margin:0;padding:5mm;break-inside:avoid;page-break-inside:avoid}
+    .fsd-content .pdf-chart-stack svg{display:block;width:100%;max-height:none}
     @media print{.fsd-content>h1{-webkit-print-color-adjust:exact;print-color-adjust:exact}.fsd-content .fsd-section h2{break-after:avoid;page-break-after:avoid}}
   </style>`;
   const rows = [
