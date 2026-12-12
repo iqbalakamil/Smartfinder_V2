@@ -1491,9 +1491,6 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
   const quality = latestStructuredAnalysis?.data_quality || {};
   const topDistrict = latestStructuredAnalysis?.district_analysis?.[0] || {};
   const scenarios = market?.market_size_scenarios || {};
-  const samFactor = Number(formula.sam_factor) || 0;
-  const midPenetrationRate = Number(scenarios?.mid?.penetration_rate) || 0.02;
-  const branchCapacityMax = Number(latestStructuredAnalysis?.unit_economics?.branch_capacity_band?.max) || 300;
   const demographyReport = getPdfDemographyReport(latestStructuredAnalysis)
     || getPdfDemographyReport(latestAnalysisContext?.demographyPayload)
     || latestAnalysisContext?.demographyPayload?.report
@@ -1715,15 +1712,16 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
             <div class="card pdf-kpi"><span>TAM · SAM · SOM</span><strong>${escapeHtml(`${formatNumber(market.tam)} · ${formatNumber(market.sam)} · ${formatNumber(market.som)}`)}</strong></div>
           </div>
         </div>
-        <div class="card market-formula-card">
-          <h3>Rumus dan asumsi utama</h3>
-          <p><b>TAM · total pasar:</b> ${escapeHtml(formatNumber(market.tam))} anak usia 2–7 tahun di area analisa.</p>
-          <p><b>SAM · pasar yang dapat dilayani:</b> TAM × ${(samFactor * 100).toFixed(0)}% faktor wilayah (${escapeHtml(formula.pricing_segment || formula.region_benchmark || "segmentasi area")}) = <b>${escapeHtml(formatNumber(market.sam))} anak</b>.</p>
-          <p><b>SOM · target realistis:</b> SAM × ${(midPenetrationRate * 100).toFixed(0)}% penetrasi, dibatasi kapasitas cabang maksimum ${escapeHtml(formatNumber(branchCapacityMax))} siswa = <b>${escapeHtml(formatNumber(market.som))} siswa</b>.</p>
-          <p><b>Market Size · kapasitas pasar saat ini:</b> ${escapeHtml(formatNumber(formula.competitor_poi_count))} kompetitor × ${escapeHtml(formatNumber(formula.average_capacity_benchmark))} kursi rata-rata = <b>${marketSizeChildren != null ? `${escapeHtml(formatNumber(marketSizeChildren))} kursi anak` : "belum tersedia"}</b>.</p>
-          <p><b>Potensi omzet kapasitas penuh/tahun:</b> kompetitor × kapasitas rata-rata × SPP ${escapeHtml(formatCurrency(fixedMonthlyFee))}/bulan × 12 = <b>${escapeHtml(formatCurrency(market.market_size))}/tahun</b>.</p>
-          <p><b>Proyeksi omzet target SOM:</b> ${escapeHtml(formatNumber(market.som))} siswa × SPP ${escapeHtml(formatCurrency(fixedMonthlyFee))}/bulan × 12 = <b>${escapeHtml(formatCurrency(scenarios?.mid?.annual_revenue ?? ((Number(market.som) || 0) * fixedMonthlyFee * 12)))}/tahun</b>.</p>
-          <p class="muted">TAM/SAM/SOM mengukur permintaan anak; Market Size kursi mengukur kapasitas pesaing yang terdata. Potensi omzet kapasitas penuh bukan pendapatan aktual dan belum mengurangi okupansi. Validasi dengan survei keterisian kursi dan kesediaan bayar.</p>
+        <div class="pdf-kpi-grid">
+          <div class="card pdf-kpi"><span>TAM · total pasar</span><strong>${escapeHtml(formatNumber(market.tam))} anak</strong></div>
+          <div class="card pdf-kpi"><span>SAM · pasar terlayani</span><strong>${escapeHtml(formatNumber(market.sam))} anak</strong></div>
+          <div class="card pdf-kpi"><span>SOM · target realistis</span><strong>${escapeHtml(formatNumber(market.som))} siswa</strong></div>
+          <div class="card pdf-kpi"><span>Market Size · kapasitas anak</span><strong>${marketSizeChildren != null ? `${escapeHtml(formatNumber(marketSizeChildren))} anak` : "-"}</strong></div>
+          <div class="card pdf-kpi"><span>Potensi omzet kapasitas penuh / tahun</span><strong>${escapeHtml(formatCurrency(market.market_size))}</strong></div>
+          <div class="card pdf-kpi"><span>Proyeksi omzet SOM / tahun</span><strong>${escapeHtml(formatCurrency(scenarios?.mid?.annual_revenue ?? ((Number(market.som) || 0) * fixedMonthlyFee * 12)))}</strong></div>
+          <div class="card pdf-kpi"><span>Nilai tanah rata-rata / m²</span><strong>${landValueSummary?.average != null ? escapeHtml(formatCurrency(landValueSummary.average)) : "-"}</strong></div>
+          <div class="card pdf-kpi"><span>Nilai tanah median / m²</span><strong>${landValueSummary?.median != null ? escapeHtml(formatCurrency(landValueSummary.median)) : "-"}</strong></div>
+          <div class="card pdf-kpi"><span>Penggunaan tanah terbanyak</span><strong>${landValueSummary?.majorityLandUse ? `${escapeHtml(landValueSummary.majorityLandUse.label)} · ${escapeHtml(formatNumber(landValueSummary.majorityLandUse.count))} titik` : "-"}</strong></div>
         </div>
         <div class="analysis-grid">
           <div class="card">
@@ -1732,7 +1730,6 @@ function buildPdfReportHtml(landValueSummary = null, selectedPois = null) {
           <div class="card">
             <h3>Potensi revenue tahunan</h3>${scenarioRevenueChartHtml}
             <div class="pdf-kpi-grid compact-kpis"><div class="pdf-kpi"><span>Market share</span><strong>${escapeHtml(market.market_share != null ? `${market.market_share}%` : "-")}</strong></div><div class="pdf-kpi"><span>Market gap</span><strong>${escapeHtml(formatNumber(market.market_gap))}</strong></div></div>
-            <p class="muted">Market Share Backend membandingkan target siswa SOM dengan total kapasitas kompetitor yang terdata. Nilai ini menunjukkan porsi terhadap kapasitas pesaing, bukan penetrasi SAM.</p>
           </div>
         </div>
       </section>
@@ -3351,16 +3348,6 @@ function buildDetailedTtamSamSomEstimate(structuredResult, aiResult) {
   if (nielsenSes) {
     html += `<div class="pp-section" style="margin-top:10px;border-left:4px solid #7c3aed;"><h4>SES Rumah Tangga · Metode Nielsen</h4><strong>${nielsenSes.score}/26 · ${escapeHtml(nielsenSes.segment)}</strong><p>Skor komponen: pangan ${nielsenSes.components.food}, air ${nielsenSes.components.water}, energi memasak ${nielsenSes.components.cooking}, listrik ${nielsenSes.components.electricity}.</p></div>`;
   }
-
-  html += `<div style="margin-top:12px;padding:14px;background:#f8fafc;border:1px solid #dbe5eb;border-radius:10px;">`;
-  html += `<h5 style="margin:0 0 8px;color:#123f4c;">Ringkasan Market untuk Investor</h5>`;
-  html += `<p><b>TAM:</b> ${formatNumber(tam)} anak usia 2-7 tahun di area analisa.</p>`;
-  html += `<p><b>SAM:</b> TAM ${formatNumber(tam)} × faktor wilayah ${(samFactor * 100).toFixed(0)}% (${escapeHtml(priceSegment)}) = <b>${formatNumber(sam)} anak.</b></p>`;
-  html += `<p><b>SOM:</b> SAM ${formatNumber(sam)} × penetrasi ${(midPenetrationRate * 100).toFixed(0)}%, dibatasi kapasitas maksimum ${formatNumber(branchCapacityMax)} siswa = <b>${formatNumber(som)} siswa.</b></p>`;
-  html += `<p><b>Market Size kapasitas:</b> ${formatNumber(competitorCount)} kompetitor × ${formatNumber(capacityPerPoi)} kursi rata-rata = <b>${marketSizeChildren != null ? `${formatNumber(marketSizeChildren)} kursi anak` : "belum tersedia"}.</b></p>`;
-  html += `<p><b>Omzet pasar kompetitor/tahun:</b> ${formatNumber(competitorCount)} × ${formatNumber(capacityPerPoi)} × ${formatCurrency(sppMonthly)} × 12 = <b>${formatCurrency(marketSize)}.</b></p>`;
-  html += `<p><b>Omzet target SOM/tahun:</b> ${formatNumber(som)} siswa × ${formatCurrency(sppMonthly)} × 12 = <b>${formatCurrency(scenarios?.mid?.annual_revenue ?? (som * sppMonthly * 12))}.</b></p>`;
-  html += `<p style="font-size:11px;color:#64748b;margin-bottom:0;">TAM/SAM/SOM mengukur permintaan anak. Market Size kapasitas menunjukkan kursi kompetitor yang terdata. Potensi omzet memakai kapasitas penuh, bukan penjualan aktual; validasi dengan okupansi serta survei harga.</p></div>`;
 
   // Detailed calculation breakdown
   html += `<div style="margin-top:14px;padding:14px;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;">`;
